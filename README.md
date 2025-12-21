@@ -42,7 +42,7 @@ dotnet run
 To create a standalone executable:
 
 ```bash
-dotnet publish -c Release -r linux-x64 --self-contained
+dotnet publish -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true
 ```
 
 Replace `linux-x64` with your target platform:
@@ -50,7 +50,28 @@ Replace `linux-x64` with your target platform:
 - `osx-x64` for macOS (Intel)
 - `osx-arm64` for macOS (Apple Silicon)
 
-## Configuration with Claude Desktop
+## Automatic Installation
+
+The easiest way to install the MCP SSH server and configure it for Claude Desktop is to use the provided installation scripts.
+
+### Windows
+
+Run the following in PowerShell:
+
+```powershell
+.\install.ps1
+```
+
+### macOS / Linux
+
+Run the following in your terminal:
+
+```bash
+chmod +x install.sh
+./install.sh
+```
+
+## Manual Configuration with Claude Desktop
 
 Add the following to your Claude Desktop configuration file:
 
