@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ssh": {
+      "command": "dotnet",
+      "args": [
+        "run",
+        "--project",
+        "/absolute/path/to/Mcp_ssh/McpSshServer.csproj"
+      ]
+    }
+  }
+}
