@@ -303,6 +303,245 @@ public static class McpSshServer
             };
         }
     }
+
+    [McpServerTool, Description("List files and directories in a local path")]
+    public static object ListLocalFiles(
+        [Description("Local directory path to list (defaults to current directory)")] string? path = null)
+    {
+        try
+        {
+            var targetPath = string.IsNullOrEmpty(path) ? Directory.GetCurrentDirectory() : path;
+
+            if (!Directory.Exists(targetPath))
+            {
+                return new { success = false, message = $"Directory not found: {targetPath}" };
+            }
+
+            var entries = new List<object>();
+
+            // Get directories
+            foreach (var dir in Directory.GetDirectories(targetPath))
+            {
+                var dirInfo = new DirectoryInfo(dir);
+                entries.Add(new
+                {
+                    name = dirInfo.Name,
+                    path = dirInfo.FullName,
+                    type = "directory",
+                    modified = dirInfo.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
+                });
+            }
+
+            // Get files
+            foreach (var file in Directory.GetFiles(targetPath))
+            {
+                var fileInfo = new FileInfo(file);
+                entries.Add(new
+                {
+                    name = fileInfo.Name,
+                    path = fileInfo.FullName,
+                    type = "file",
+                    size = fileInfo.Length,
+                    modified = fileInfo.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
+                });
+            }
+
+            return new
+            {
+                success = true,
+                path = targetPath,
+                entries = entries,
+                count = entries.Count
+            };
+        }
+        catch (Exception ex)
+        {
+            return new
+            {
+                success = false,
+                message = $"Failed to list directory: {ex.Message}"
+            };
+        }
+    }
+
+    [McpServerTool, Description("Get detailed information about a local file or directory")]
+    public static object GetLocalFileInfo(
+        [Description("Local file or directory path")] string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                var fileInfo = new FileInfo(path);
+                return new
+                {
+                    success = true,
+                    type = "file",
+                    path = fileInfo.FullName,
+                    name = fileInfo.Name,
+                    size = fileInfo.Length,
+                    size_human = FormatBytes(fileInfo.Length),
+                    created = fileInfo.CreationTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                    modified = fileInfo.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                    accessed = fileInfo.LastAccessTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                    extension = fileInfo.Extension,
+                    is_readonly = fileInfo.IsReadOnly
+                };
+            }
+            else if (Directory.Exists(path))
+            {
+                var dirInfo = new DirectoryInfo(path);
+                var fileCount = dirInfo.GetFiles().Length;
+                var dirCount = dirInfo.GetDirectories().Length;
+
+                return new
+                {
+                    success = true,
+                    type = "directory",
+                    path = dirInfo.FullName,
+                    name = dirInfo.Name,
+                    created = dirInfo.CreationTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                    modified = dirInfo.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                    accessed = dirInfo.LastAccessTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                    file_count = fileCount,
+                    directory_count = dirCount
+                };
+            }
+            else
+            {
+                return new { success = false, message = $"Path not found: {path}" };
+            }
+        }
+        catch (Exception ex)
+        {
+            return new
+            {
+                success = false,
+                message = $"Failed to get file info: {ex.Message}"
+            };
+        }
+    }
+
+    [McpServerTool, Description("Check if a local path exists and determine its type")]
+    public static object CheckLocalPath(
+        [Description("Local path to check")] string path)
+    {
+        try
+        {
+            var fileExists = File.Exists(path);
+            var dirExists = Directory.Exists(path);
+
+            return new
+            {
+                success = true,
+                path = path,
+                exists = fileExists || dirExists,
+                type = fileExists ? "file" : dirExists ? "directory" : "none",
+                absolute_path = Path.GetFullPath(path)
+            };
+        }
+        catch (Exception ex)
+        {
+            return new
+            {
+                success = false,
+                message = $"Failed to check path: {ex.Message}"
+            };
+        }
+    }
+
+    [McpServerTool, Description("Read contents of a local text file")]
+    public static async Task<object> ReadLocalFile(
+        [Description("Local file path to read")] string path,
+        [Description("Maximum bytes to read (default: 1MB)")] int max_bytes = 1048576)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return new { success = false, message = $"File not found: {path}" };
+            }
+
+            var fileInfo = new FileInfo(path);
+            if (fileInfo.Length > max_bytes)
+            {
+                return new
+                {
+                    success = false,
+                    message = $"File too large ({FormatBytes(fileInfo.Length)}). Maximum allowed: {FormatBytes(max_bytes)}"
+                };
+            }
+
+            var content = await File.ReadAllTextAsync(path);
+
+            return new
+            {
+                success = true,
+                path = path,
+                content = content,
+                size = fileInfo.Length,
+                size_human = FormatBytes(fileInfo.Length),
+                encoding = "UTF-8"
+            };
+        }
+        catch (Exception ex)
+        {
+            return new
+            {
+                success = false,
+                message = $"Failed to read file: {ex.Message}"
+            };
+        }
+    }
+
+    [McpServerTool, Description("Create a local directory")]
+    public static object CreateLocalDirectory(
+        [Description("Local directory path to create")] string path,
+        [Description("Create parent directories if they don't exist")] bool recursive = true)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                return new
+                {
+                    success = true,
+                    message = $"Directory already exists: {path}",
+                    path = Path.GetFullPath(path)
+                };
+            }
+
+            var dirInfo = Directory.CreateDirectory(path);
+
+            return new
+            {
+                success = true,
+                message = $"Directory created successfully",
+                path = dirInfo.FullName
+            };
+        }
+        catch (Exception ex)
+        {
+            return new
+            {
+                success = false,
+                message = $"Failed to create directory: {ex.Message}"
+            };
+        }
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        string[] sizes = { "B", "KB", "MB", "GB", "TB" };
+        double len = bytes;
+        int order = 0;
+        while (len >= 1024 && order < sizes.Length - 1)
+        {
+            order++;
+            len = len / 1024;
+        }
+        return $"{len:0.##} {sizes[order]}";
+    }
 }
 
 class Program

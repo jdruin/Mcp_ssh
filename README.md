@@ -7,6 +7,7 @@ A Model Context Protocol (MCP) server that provides SSH capabilities, allowing C
 - **SSH Connection Management**: Connect to remote machines using password or key-based authentication
 - **Remote Command Execution**: Execute commands on connected SSH sessions
 - **File Transfer**: Upload and download files using SCP (Secure Copy Protocol)
+- **Local File System Access**: Browse, read, and manage local files and directories for easy file transfer
 - **Multiple Connections**: Manage multiple simultaneous SSH connections
 - **Session Management**: List and disconnect active SSH sessions
 
@@ -217,6 +218,90 @@ Download a file from remote machine via SCP.
 }
 ```
 
+### 7. ssh_list_local_files
+
+List files and directories in a local path.
+
+**Parameters:**
+- `path` (optional): Local directory path to list (defaults to current directory)
+
+**Example:**
+```json
+{
+  "path": "/home/user/documents"
+}
+```
+
+**Returns:** List of files and directories with their names, paths, types, sizes, and modification times
+
+### 8. ssh_get_local_file_info
+
+Get detailed information about a local file or directory.
+
+**Parameters:**
+- `path` (required): Local file or directory path
+
+**Example:**
+```json
+{
+  "path": "/home/user/config.json"
+}
+```
+
+**Returns:** Detailed information including size, creation/modification times, permissions, and file type
+
+### 9. ssh_check_local_path
+
+Check if a local path exists and determine its type.
+
+**Parameters:**
+- `path` (required): Local path to check
+
+**Example:**
+```json
+{
+  "path": "/home/user/data"
+}
+```
+
+**Returns:** Whether the path exists, its type (file/directory/none), and absolute path
+
+### 10. ssh_read_local_file
+
+Read contents of a local text file.
+
+**Parameters:**
+- `path` (required): Local file path to read
+- `max_bytes` (optional): Maximum bytes to read (default: 1MB)
+
+**Example:**
+```json
+{
+  "path": "/home/user/config.json",
+  "max_bytes": 1048576
+}
+```
+
+**Returns:** File contents, size, and encoding information
+
+### 11. ssh_create_local_directory
+
+Create a local directory.
+
+**Parameters:**
+- `path` (required): Local directory path to create
+- `recursive` (optional): Create parent directories if they don't exist (default: true)
+
+**Example:**
+```json
+{
+  "path": "/home/user/downloads/new-folder",
+  "recursive": true
+}
+```
+
+**Returns:** Success status and created directory path
+
 ## Usage Examples
 
 ### Example 1: Connect and Execute Commands
@@ -255,6 +340,42 @@ User: Download the logs from /var/log/app.log
 Claude: [Uses ssh_download_file tool]
 ```
 
+### Example 4: Local File System Operations
+
+```
+User: List files in my Downloads folder
+
+Claude: [Uses ssh_list_local_files with path="/home/user/Downloads"]
+
+User: What's the size of document.pdf?
+
+Claude: [Uses ssh_get_local_file_info with path="/home/user/Downloads/document.pdf"]
+
+User: Create a backup directory
+
+Claude: [Uses ssh_create_local_directory with path="/home/user/backup"]
+
+User: Show me the contents of config.json
+
+Claude: [Uses ssh_read_local_file with path="/home/user/config.json"]
+
+User: Check if the data folder exists
+
+Claude: [Uses ssh_check_local_path with path="/home/user/data"]
+```
+
+### Example 5: Combined Workflow - Browse and Transfer
+
+```
+User: Connect to my server and transfer all log files from my local logs directory
+
+Claude:
+1. [Uses ssh_list_local_files to browse local logs directory]
+2. [Uses ssh_connect to connect to the remote server]
+3. [Uses ssh_upload_file for each log file found]
+4. [Uses ssh_execute to verify files on remote server]
+```
+
 ## Security Considerations
 
 - **Credentials**: This server handles sensitive SSH credentials. Use secure methods to provide credentials.
@@ -262,6 +383,7 @@ Claude: [Uses ssh_download_file tool]
 - **Network Security**: Ensure SSH connections are made over trusted networks or VPNs.
 - **Firewall**: Configure firewalls to allow SSH traffic only from trusted sources.
 - **Key-Based Auth**: Prefer key-based authentication over passwords when possible.
+- **Local File Access**: This server can read and write to the local file system. Be cautious when specifying file paths and ensure you trust the MCP client accessing your system.
 
 ## Dependencies
 
