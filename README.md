@@ -96,7 +96,8 @@ Or if using a published binary:
 {
   "mcpServers": {
     "ssh": {
-      "command": "/path/to/published/McpSshServer"
+      "command": "/path/to/published/McpSshServer",
+      "args": []
     }
   }
 }

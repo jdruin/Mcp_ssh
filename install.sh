@@ -39,14 +39,14 @@ echo "Updating Claude Desktop configuration..."
 
 if [ ! -f "$CONFIG_PATH" ]; then
     mkdir -p "$(dirname "$CONFIG_PATH")"
-    echo "{\"mcpServers\": {\"ssh\": {\"command\": \"$EXE_PATH\"}}}" > "$CONFIG_PATH"
+    echo "{\"mcpServers\": {\"ssh\": {\"command\": \"$EXE_PATH\", \"args\": []}}}" > "$CONFIG_PATH"
 else
     # Use python to update JSON as it's usually available on macOS/Linux
     python3 -c "
 import json
 import os
 
-config_path = '$CONFIG_PATH'
+config_path = os.path.expanduser('$CONFIG_PATH')
 exe_path = '$EXE_PATH'
 
 with open(config_path, 'r') as f:
@@ -55,7 +55,7 @@ with open(config_path, 'r') as f:
 if 'mcpServers' not in config:
     config['mcpServers'] = {}
 
-config['mcpServers']['ssh'] = {'command': exe_path}
+config['mcpServers']['ssh'] = {'command': exe_path, 'args': []}
 
 with open(config_path, 'w') as f:
     json.dump(config, f, indent=2)

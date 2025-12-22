@@ -30,10 +30,12 @@ if (-not (Test-Path $configPath)) {
         mcpServers = @{
             ssh = @{
                 command = $exePath
+                args = @()
             }
         }
     }
-    $config | ConvertTo-Json -Depth 10 | Out-File $configPath -Encoding utf8
+    $json = $config | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($configPath, $json)
 } else {
     $configJson = Get-Content $configPath -Raw | ConvertFrom-Json
     
@@ -43,6 +45,7 @@ if (-not (Test-Path $configPath)) {
     
     $sshConfig = @{
         command = $exePath
+        args = @()
     }
 
     if ($configJson.mcpServers.PSObject.Properties["ssh"]) {
@@ -52,7 +55,8 @@ if (-not (Test-Path $configPath)) {
         $configJson.mcpServers | Add-Member -MemberType NoteProperty -Name "ssh" -Value $sshConfig
     }
 
-    $configJson | ConvertTo-Json -Depth 10 | Out-File $configPath -Encoding utf8
+    $json = $configJson | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($configPath, $json)
 }
 
 Write-Host "Successfully installed and configured MCP SSH Server!" -ForegroundColor Green
