@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text;
 using System.Text.Json;
 using System.ComponentModel;
@@ -6,6 +8,10 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
+using OpenTelemetry;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using Renci.SshNet;
 
 namespace McpSshServer;
@@ -17,6 +23,38 @@ public static class McpSshServer
     private static readonly Dictionary<string, ScpClient> _scpConnections = new();
     private static readonly object _lock = new();
 
+    // OpenTelemetry instrumentation
+    private static readonly ActivitySource ActivitySource = new("McpSshServer", "1.0.0");
+    private static readonly Meter Meter = new("McpSshServer", "1.0.0");
+
+    // Metrics
+    private static readonly Counter<long> ConnectionCounter = Meter.CreateCounter<long>(
+        "mcp.ssh.connections.total",
+        description: "Total number of SSH connection attempts");
+
+    private static readonly Counter<long> CommandCounter = Meter.CreateCounter<long>(
+        "mcp.ssh.commands.total",
+        description: "Total number of SSH commands executed");
+
+    private static readonly Counter<long> FileTransferCounter = Meter.CreateCounter<long>(
+        "mcp.ssh.file_transfers.total",
+        description: "Total number of file transfers");
+
+    private static readonly Histogram<double> CommandDuration = Meter.CreateHistogram<double>(
+        "mcp.ssh.command.duration",
+        unit: "ms",
+        description: "Duration of SSH command execution");
+
+    private static readonly Histogram<long> FileTransferSize = Meter.CreateHistogram<long>(
+        "mcp.ssh.file_transfer.size",
+        unit: "bytes",
+        description: "Size of file transfers");
+
+    private static readonly ObservableGauge<int> ActiveConnections = Meter.CreateObservableGauge(
+        "mcp.ssh.connections.active",
+        () => _connections.Count,
+        description: "Number of active SSH connections");
+
     [McpServerTool, Description("Connect to a remote machine via SSH")]
     public static async Task<object> Connect(
         [Description("The remote host to connect to")] string host,
@@ -26,16 +64,25 @@ public static class McpSshServer
         [Description("Path to the private key file")] string? private_key_path = null,
         [Description("Passphrase for the private key")] string? private_key_passphrase = null)
     {
+        using var activity = ActivitySource.StartActivity("ssh.connect", ActivityKind.Client);
+        activity?.SetTag("ssh.host", host);
+        activity?.SetTag("ssh.port", port);
+        activity?.SetTag("ssh.username", username);
+        activity?.SetTag("ssh.auth_method", !string.IsNullOrEmpty(private_key_path) ? "key" : "password");
+
         try
         {
             if (string.IsNullOrEmpty(username)) throw new ArgumentException("username is required");
 
             var connectionId = $"{username}@{host}:{port}";
+            activity?.SetTag("ssh.connection_id", connectionId);
 
             lock (_lock)
             {
                 if (_connections.ContainsKey(connectionId))
                 {
+                    ConnectionCounter.Add(1, new("result", "already_connected"), new("host", host));
+                    activity?.SetStatus(ActivityStatusCode.Error, "Already connected");
                     return new { success = false, message = $"Already connected to {connectionId}" };
                 }
             }
@@ -68,6 +115,8 @@ public static class McpSshServer
             }
             else
             {
+                ConnectionCounter.Add(1, new("result", "missing_credentials"), new("host", host));
+                activity?.SetStatus(ActivityStatusCode.Error, "Missing credentials");
                 return new { success = false, message = "Either password or private_key_path must be provided" };
             }
 
@@ -84,6 +133,9 @@ public static class McpSshServer
                 _scpConnections[connectionId] = scpClient;
             }
 
+            ConnectionCounter.Add(1, new("result", "success"), new("host", host));
+            activity?.SetStatus(ActivityStatusCode.Ok);
+
             return new
             {
                 success = true,
@@ -93,6 +145,10 @@ public static class McpSshServer
         }
         catch (Exception ex)
         {
+            ConnectionCounter.Add(1, new("result", "error"), new("host", host));
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.RecordException(ex);
+
             return new
             {
                 success = false,
@@ -107,6 +163,13 @@ public static class McpSshServer
         [Description("The command to execute")] string command,
         [Description("Timeout in seconds")] int timeout_seconds = 30)
     {
+        using var activity = ActivitySource.StartActivity("ssh.execute", ActivityKind.Client);
+        activity?.SetTag("ssh.connection_id", connection_id);
+        activity?.SetTag("ssh.command", command);
+        activity?.SetTag("ssh.timeout_seconds", timeout_seconds);
+
+        var startTime = Stopwatch.GetTimestamp();
+
         try
         {
             SshClient? client;
@@ -114,12 +177,14 @@ public static class McpSshServer
             {
                 if (!_connections.TryGetValue(connection_id, out client))
                 {
+                    activity?.SetStatus(ActivityStatusCode.Error, "Connection not found");
                     return new { success = false, message = $"No active connection found for {connection_id}" };
                 }
             }
 
             if (!client.IsConnected)
             {
+                activity?.SetStatus(ActivityStatusCode.Error, "Connection not active");
                 return new { success = false, message = $"Connection {connection_id} is not connected" };
             }
 
@@ -136,6 +201,17 @@ public static class McpSshServer
                 };
             });
 
+            var duration = Stopwatch.GetElapsedTime(startTime).TotalMilliseconds;
+            CommandDuration.Record(duration,
+                new("connection_id", connection_id),
+                new("exit_code", result.exit_code.ToString()));
+            CommandCounter.Add(1,
+                new("result", "success"),
+                new("exit_code", result.exit_code.ToString()));
+
+            activity?.SetTag("ssh.exit_code", result.exit_code);
+            activity?.SetStatus(ActivityStatusCode.Ok);
+
             return new
             {
                 success = true,
@@ -148,6 +224,15 @@ public static class McpSshServer
         }
         catch (Exception ex)
         {
+            var duration = Stopwatch.GetElapsedTime(startTime).TotalMilliseconds;
+            CommandDuration.Record(duration,
+                new("connection_id", connection_id),
+                new("exit_code", "error"));
+            CommandCounter.Add(1, new("result", "error"));
+
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.RecordException(ex);
+
             return new
             {
                 success = false,
@@ -160,6 +245,9 @@ public static class McpSshServer
     public static object Disconnect(
         [Description("The connection ID to disconnect")] string connection_id)
     {
+        using var activity = ActivitySource.StartActivity("ssh.disconnect", ActivityKind.Client);
+        activity?.SetTag("ssh.connection_id", connection_id);
+
         try
         {
             lock (_lock)
@@ -179,6 +267,8 @@ public static class McpSshServer
                 }
             }
 
+            activity?.SetStatus(ActivityStatusCode.Ok);
+
             return new
             {
                 success = true,
@@ -187,6 +277,9 @@ public static class McpSshServer
         }
         catch (Exception ex)
         {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.RecordException(ex);
+
             return new
             {
                 success = false,
@@ -198,6 +291,8 @@ public static class McpSshServer
     [McpServerTool, Description("List all active SSH connections")]
     public static object ListConnections()
     {
+        using var activity = ActivitySource.StartActivity("ssh.list_connections", ActivityKind.Server);
+
         lock (_lock)
         {
             var connections = _connections.Select(kvp => new
@@ -205,6 +300,9 @@ public static class McpSshServer
                 connection_id = kvp.Key,
                 is_connected = kvp.Value.IsConnected
             }).ToList();
+
+            activity?.SetTag("ssh.connections.count", connections.Count);
+            activity?.SetStatus(ActivityStatusCode.Ok);
 
             return new
             {
@@ -221,6 +319,11 @@ public static class McpSshServer
         [Description("Local path of the file")] string local_path,
         [Description("Remote path for the file")] string remote_path)
     {
+        using var activity = ActivitySource.StartActivity("ssh.upload_file", ActivityKind.Client);
+        activity?.SetTag("ssh.connection_id", connection_id);
+        activity?.SetTag("ssh.local_path", local_path);
+        activity?.SetTag("ssh.remote_path", remote_path);
+
         try
         {
             ScpClient? scpClient;
@@ -228,20 +331,30 @@ public static class McpSshServer
             {
                 if (!_scpConnections.TryGetValue(connection_id, out scpClient))
                 {
+                    activity?.SetStatus(ActivityStatusCode.Error, "Connection not found");
                     return new { success = false, message = $"No active connection found for {connection_id}" };
                 }
             }
 
             if (!File.Exists(local_path))
             {
+                activity?.SetStatus(ActivityStatusCode.Error, "File not found");
                 return new { success = false, message = $"Local file not found: {local_path}" };
             }
+
+            var fileInfo = new FileInfo(local_path);
+            var fileSize = fileInfo.Length;
+            activity?.SetTag("ssh.file_size", fileSize);
 
             await Task.Run(() =>
             {
                 using var fileStream = File.OpenRead(local_path);
                 scpClient.Upload(fileStream, remote_path);
             });
+
+            FileTransferCounter.Add(1, new("direction", "upload"), new("result", "success"));
+            FileTransferSize.Record(fileSize, new("direction", "upload"));
+            activity?.SetStatus(ActivityStatusCode.Ok);
 
             return new
             {
@@ -254,6 +367,10 @@ public static class McpSshServer
         }
         catch (Exception ex)
         {
+            FileTransferCounter.Add(1, new("direction", "upload"), new("result", "error"));
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.RecordException(ex);
+
             return new
             {
                 success = false,
@@ -268,6 +385,11 @@ public static class McpSshServer
         [Description("Remote path of the file")] string remote_path,
         [Description("Local path for the file")] string local_path)
     {
+        using var activity = ActivitySource.StartActivity("ssh.download_file", ActivityKind.Client);
+        activity?.SetTag("ssh.connection_id", connection_id);
+        activity?.SetTag("ssh.remote_path", remote_path);
+        activity?.SetTag("ssh.local_path", local_path);
+
         try
         {
             ScpClient? scpClient;
@@ -275,6 +397,7 @@ public static class McpSshServer
             {
                 if (!_scpConnections.TryGetValue(connection_id, out scpClient))
                 {
+                    activity?.SetStatus(ActivityStatusCode.Error, "Connection not found");
                     return new { success = false, message = $"No active connection found for {connection_id}" };
                 }
             }
@@ -284,6 +407,14 @@ public static class McpSshServer
                 using var fileStream = File.OpenWrite(local_path);
                 scpClient.Download(remote_path, fileStream);
             });
+
+            var fileInfo = new FileInfo(local_path);
+            var fileSize = fileInfo.Length;
+            activity?.SetTag("ssh.file_size", fileSize);
+
+            FileTransferCounter.Add(1, new("direction", "download"), new("result", "success"));
+            FileTransferSize.Record(fileSize, new("direction", "download"));
+            activity?.SetStatus(ActivityStatusCode.Ok);
 
             return new
             {
@@ -296,6 +427,10 @@ public static class McpSshServer
         }
         catch (Exception ex)
         {
+            FileTransferCounter.Add(1, new("direction", "download"), new("result", "error"));
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.RecordException(ex);
+
             return new
             {
                 success = false,
@@ -308,12 +443,16 @@ public static class McpSshServer
     public static object ListLocalFiles(
         [Description("Local directory path to list (defaults to current directory)")] string? path = null)
     {
+        using var activity = ActivitySource.StartActivity("local.list_files", ActivityKind.Server);
+
         try
         {
             var targetPath = string.IsNullOrEmpty(path) ? Directory.GetCurrentDirectory() : path;
+            activity?.SetTag("local.path", targetPath);
 
             if (!Directory.Exists(targetPath))
             {
+                activity?.SetStatus(ActivityStatusCode.Error, "Directory not found");
                 return new { success = false, message = $"Directory not found: {targetPath}" };
             }
 
@@ -346,6 +485,9 @@ public static class McpSshServer
                 });
             }
 
+            activity?.SetTag("local.entries_count", entries.Count);
+            activity?.SetStatus(ActivityStatusCode.Ok);
+
             return new
             {
                 success = true,
@@ -356,6 +498,9 @@ public static class McpSshServer
         }
         catch (Exception ex)
         {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.RecordException(ex);
+
             return new
             {
                 success = false,
@@ -368,11 +513,18 @@ public static class McpSshServer
     public static object GetLocalFileInfo(
         [Description("Local file or directory path")] string path)
     {
+        using var activity = ActivitySource.StartActivity("local.get_file_info", ActivityKind.Server);
+        activity?.SetTag("local.path", path);
+
         try
         {
             if (File.Exists(path))
             {
                 var fileInfo = new FileInfo(path);
+                activity?.SetTag("local.type", "file");
+                activity?.SetTag("local.size", fileInfo.Length);
+                activity?.SetStatus(ActivityStatusCode.Ok);
+
                 return new
                 {
                     success = true,
@@ -394,6 +546,11 @@ public static class McpSshServer
                 var fileCount = dirInfo.GetFiles().Length;
                 var dirCount = dirInfo.GetDirectories().Length;
 
+                activity?.SetTag("local.type", "directory");
+                activity?.SetTag("local.file_count", fileCount);
+                activity?.SetTag("local.directory_count", dirCount);
+                activity?.SetStatus(ActivityStatusCode.Ok);
+
                 return new
                 {
                     success = true,
@@ -409,11 +566,15 @@ public static class McpSshServer
             }
             else
             {
+                activity?.SetStatus(ActivityStatusCode.Error, "Path not found");
                 return new { success = false, message = $"Path not found: {path}" };
             }
         }
         catch (Exception ex)
         {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.RecordException(ex);
+
             return new
             {
                 success = false,
@@ -426,22 +587,33 @@ public static class McpSshServer
     public static object CheckLocalPath(
         [Description("Local path to check")] string path)
     {
+        using var activity = ActivitySource.StartActivity("local.check_path", ActivityKind.Server);
+        activity?.SetTag("local.path", path);
+
         try
         {
             var fileExists = File.Exists(path);
             var dirExists = Directory.Exists(path);
+            var pathType = fileExists ? "file" : dirExists ? "directory" : "none";
+
+            activity?.SetTag("local.exists", fileExists || dirExists);
+            activity?.SetTag("local.type", pathType);
+            activity?.SetStatus(ActivityStatusCode.Ok);
 
             return new
             {
                 success = true,
                 path = path,
                 exists = fileExists || dirExists,
-                type = fileExists ? "file" : dirExists ? "directory" : "none",
+                type = pathType,
                 absolute_path = Path.GetFullPath(path)
             };
         }
         catch (Exception ex)
         {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.RecordException(ex);
+
             return new
             {
                 success = false,
@@ -455,16 +627,24 @@ public static class McpSshServer
         [Description("Local file path to read")] string path,
         [Description("Maximum bytes to read (default: 1MB)")] int max_bytes = 1048576)
     {
+        using var activity = ActivitySource.StartActivity("local.read_file", ActivityKind.Server);
+        activity?.SetTag("local.path", path);
+        activity?.SetTag("local.max_bytes", max_bytes);
+
         try
         {
             if (!File.Exists(path))
             {
+                activity?.SetStatus(ActivityStatusCode.Error, "File not found");
                 return new { success = false, message = $"File not found: {path}" };
             }
 
             var fileInfo = new FileInfo(path);
+            activity?.SetTag("local.file_size", fileInfo.Length);
+
             if (fileInfo.Length > max_bytes)
             {
+                activity?.SetStatus(ActivityStatusCode.Error, "File too large");
                 return new
                 {
                     success = false,
@@ -473,6 +653,8 @@ public static class McpSshServer
             }
 
             var content = await File.ReadAllTextAsync(path);
+
+            activity?.SetStatus(ActivityStatusCode.Ok);
 
             return new
             {
@@ -486,6 +668,9 @@ public static class McpSshServer
         }
         catch (Exception ex)
         {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.RecordException(ex);
+
             return new
             {
                 success = false,
@@ -499,10 +684,17 @@ public static class McpSshServer
         [Description("Local directory path to create")] string path,
         [Description("Create parent directories if they don't exist")] bool recursive = true)
     {
+        using var activity = ActivitySource.StartActivity("local.create_directory", ActivityKind.Server);
+        activity?.SetTag("local.path", path);
+        activity?.SetTag("local.recursive", recursive);
+
         try
         {
             if (Directory.Exists(path))
             {
+                activity?.SetTag("local.already_exists", true);
+                activity?.SetStatus(ActivityStatusCode.Ok);
+
                 return new
                 {
                     success = true,
@@ -513,6 +705,9 @@ public static class McpSshServer
 
             var dirInfo = Directory.CreateDirectory(path);
 
+            activity?.SetTag("local.already_exists", false);
+            activity?.SetStatus(ActivityStatusCode.Ok);
+
             return new
             {
                 success = true,
@@ -522,6 +717,9 @@ public static class McpSshServer
         }
         catch (Exception ex)
         {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.RecordException(ex);
+
             return new
             {
                 success = false,
@@ -549,12 +747,61 @@ class Program
     static async Task Main(string[] args)
     {
         var builder = Host.CreateApplicationBuilder(args);
+
+        // Configure logging
         builder.Logging.AddConsole(consoleLogOptions =>
         {
             // Configure all logs to go to stderr
             consoleLogOptions.LogToStandardErrorThreshold = LogLevel.Trace;
         });
 
+        // Configure OpenTelemetry
+        var serviceName = "McpSshServer";
+        var serviceVersion = "1.0.0";
+
+        // Add OpenTelemetry Tracing
+        builder.Services.AddOpenTelemetry()
+            .ConfigureResource(resource => resource
+                .AddService(serviceName: serviceName, serviceVersion: serviceVersion)
+                .AddAttributes(new Dictionary<string, object>
+                {
+                    ["deployment.environment"] = Environment.GetEnvironmentVariable("ENVIRONMENT") ?? "development",
+                    ["host.name"] = Environment.MachineName
+                }))
+            .WithTracing(tracing => tracing
+                .AddSource("McpSshServer")
+                .SetSampler(new AlwaysOnSampler())
+                .AddConsoleExporter(options =>
+                {
+                    options.Targets = OpenTelemetry.Exporter.ConsoleExporterOutputTargets.Console;
+                })
+                .AddOtlpExporter(options =>
+                {
+                    // Configure OTLP endpoint via environment variable
+                    // Example: export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
+                    var endpoint = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT");
+                    if (!string.IsNullOrEmpty(endpoint))
+                    {
+                        options.Endpoint = new Uri(endpoint);
+                    }
+                }))
+            .WithMetrics(metrics => metrics
+                .AddMeter("McpSshServer")
+                .AddRuntimeInstrumentation()
+                .AddConsoleExporter(options =>
+                {
+                    options.Targets = OpenTelemetry.Exporter.ConsoleExporterOutputTargets.Console;
+                })
+                .AddOtlpExporter(options =>
+                {
+                    var endpoint = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT");
+                    if (!string.IsNullOrEmpty(endpoint))
+                    {
+                        options.Endpoint = new Uri(endpoint);
+                    }
+                }));
+
+        // Configure MCP Server
         builder.Services
             .AddMcpServer()
             .WithStdioServerTransport()
